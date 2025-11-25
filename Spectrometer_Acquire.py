@@ -195,6 +195,15 @@ class SpectrometerApp:
         self.acquiring_label = ttk.Label(acquisition_frame, text="", foreground="red")
         self.acquiring_label.pack(side=tk.LEFT, padx=5, pady=5)
 
+        # NEW: Stop Scan button (for FROG scans)
+        self.stop_scan_button = ttk.Button(
+            acquisition_frame,
+            text="Stop Scan",
+            command=self.stop_frog_scan,
+            state="disabled"
+        )
+        self.stop_scan_button.pack(side=tk.LEFT, padx=5, pady=5)
+
         # Buttons for various controls
         button_frame = ttk.Frame(control_frame)
         button_frame.pack(fill=tk.X, pady=5)
@@ -221,6 +230,8 @@ class SpectrometerApp:
         self.running_event = threading.Event()
         self.running_event.set()
         self.request_frog_spectrum = threading.Event()
+        self.stop_scan_event = threading.Event()   # NEW: event to request stopping a FROG scan
+
         self.update_thread = threading.Thread(target=self.spectrum_update_loop)
         self.update_thread.daemon = True
         self.update_thread.start()
@@ -487,6 +498,7 @@ class SpectrometerApp:
         self.scan_frame.pack(fill=tk.X)
         self.frog_mode = True
         self.acquire_button.config(text='Start Scan', command=self.start_frog_scan)
+        self.stop_scan_button.config(state="disabled")  # make sure it's disabled until a scan starts
         self.stage_interface()
     
     def stage_interface(self):
@@ -520,16 +532,32 @@ class SpectrometerApp:
                                  f"Please enter a valid non-negative number of seconds.\n\n{e}")
             return
 
+        self.stop_scan_event.clear()  # reset stop flag
         self.acquire_button.config(state="disabled")
+        self.stop_scan_button.config(state="normal")
         self.acquiring_label.config(text="Acquiring FROG scan")
         self.calculate_step_number()
         self.frog_thread = threading.Thread(target=self.frog_scan_loop)
         self.frog_thread.daemon = True
         self.frog_thread.start()
+
+    def stop_frog_scan(self):
+        """Request the currently running FROG scan to stop."""
+        print("Stop scan requested.")
+        self.stop_scan_event.set()
         
     def frog_scan_loop(self):
         n_steps = len(self.stage_steps)
+        last_step = 0
+
         for p, position in enumerate(self.stage_steps):
+            last_step = p
+
+            # Check if stop has been requested
+            if self.stop_scan_event.is_set():
+                print("Stopping FROG scan before moving to next position.")
+                break
+
             self.scan_step_number_label.config(text=f"step {p}/{n_steps}", foreground="red")
             self.stage.move_absolute(self.motor_number, str(position))
             while True:
@@ -538,20 +566,59 @@ class SpectrometerApp:
                         break
                 except Exception as e:
                     print(f"Exception in checking motion status: {str(e)}")
+                if self.stop_scan_event.is_set():
+                    print("Stopping FROG scan during motion wait.")
+                    break
                 time.sleep(0.05)
 
+            if self.stop_scan_event.is_set():
+                break
+
             # Wait user-defined time (seconds) after motion stop before acquiring spectrum
-            time.sleep(self.step_wait_seconds)
+            elapsed_wait = 0.0
+            while elapsed_wait < self.step_wait_seconds:
+                if self.stop_scan_event.is_set():
+                    print("Stopping FROG scan during wait time.")
+                    break
+                time.sleep(0.05)
+                elapsed_wait += 0.05
+
+            if self.stop_scan_event.is_set():
+                break
 
             self.request_frog_spectrum.set()
             while self.request_frog_spectrum.is_set():
+                if self.stop_scan_event.is_set():
+                    print("Stopping FROG scan while waiting for spectrum.")
+                    # Let spectrum thread clear the flag; just break out of wait
+                    break
                 time.sleep(0.05)
-        self.scan_step_number_label.config(text=f"step {n_steps}/{n_steps}", foreground="blue")
-        self.save_spectra()
+
+            if self.stop_scan_event.is_set():
+                break
+
+        # After loop finishes (either normally or via stop)
+        if self.stop_scan_event.is_set():
+            self.scan_step_number_label.config(
+                text=f"stopped at step {last_step}/{n_steps}", foreground="blue"
+            )
+            print("FROG scan stopped by user.")
+        else:
+            self.scan_step_number_label.config(
+                text=f"step {n_steps}/{n_steps}", foreground="blue"
+            )
+            print("FROG scan finished.")
+
+        # Save whatever we collected
+        if len(self.acquired_spectra) > 0:
+            self.save_spectra()
+
         time.sleep(2)
         self.calculate_step_number()
         self.acquiring_label.config(text="")
         self.acquire_button.config(state="enabled")
+        self.stop_scan_button.config(state="disabled")
+        self.stop_scan_event.clear()
         return
 
     def close(self):
